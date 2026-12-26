@@ -17,6 +17,9 @@ import { TeraboxError, type DownloadPlan } from "../terabox";
  * each connection (about 1 MB/s on a free account), which is why more
  * connections means more speed, up to what the line carries.
  *
+ * A connection that only trickles while others run well is closed, and the rest
+ * of its block is asked for again, so that it cannot hold up the end of the file.
+ *
  * Bytes go to "<name>.part" with a small "<name>.part.json" beside it that
  * records how much of each block has arrived. Stopping keeps both, and the next
  * run for the same file carries on from there.
@@ -41,6 +44,14 @@ const BLOCKS_PER_CONNECTION = 4;
 const STALLED_MS = 30_000;
 /** No byte on any connection for this long ends the download as failed. */
 const GIVE_UP_MS = 120_000;
+/** A connection slower than this share of what the best server gave per connection lately is a slow one. */
+const SLOW_SHARE = 0.2;
+/** How much of that best figure is kept each second, so that it outlives the fast connections but follows a line that slows down. */
+const BEST_KEPT = 0.95;
+/** Seconds a connection is watched before it can be closed for being slow; longer each time its block is given up. */
+const SLOW_AFTER_TICKS = 5;
+/** A slow connection this close to the end of its block may finish it. */
+const NEARLY_DONE_SECONDS = 5;
 /** How often progress is written to disk. */
 const SAVE_EVERY_MS = 3_000;
 /** Links are asked for again at most this often, however many connections are refused. */
@@ -61,7 +72,25 @@ export class TransferError extends Error {
 /** A failure of one request. The block goes back in the queue and is tried again. */
 class Retry extends Error {}
 
-type Block = { start: number; end: number; got: number };
+type Block = {
+  start: number;
+  end: number;
+  got: number;
+  /** Times a connection was closed for fetching it too slowly. */
+  drops: number;
+};
+
+/** One connection that is receiving a block. */
+type Stream = {
+  block: Block;
+  /** Bytes per second, smoothed. */
+  rate: number;
+  /** Bytes since the last one-second tick. */
+  fresh: number;
+  /** Ticks it has been receiving for. */
+  ticks: number;
+  close: () => void;
+};
 
 type Server = {
   host: string;
@@ -70,6 +99,8 @@ type Server = {
   active: number;
   /** Bytes per second, smoothed. */
   rate: number;
+  /** Bytes per second for each connection, smoothed. Kept while no connection is open. */
+  pace: number;
   /** Bytes since the last one-second tick. */
   fresh: number;
   /** Ticks it has been measured for. Until a few have passed it is treated as untested. */
@@ -142,6 +173,9 @@ export class Transfer {
   private servers: Server[] = [];
   private queue: Block[] = [];
   private blocks: Block[] = [];
+  private readonly streams = new Set<Stream>();
+  /** The most a server has given per connection lately, in bytes per second. */
+  private bestPace = 0;
   private blockSize = MAX_BLOCK_BYTES;
   private file!: FileHandle;
   private agents!: { http: http.Agent; https: https.Agent };
@@ -205,7 +239,7 @@ export class Transfer {
       // The same object is kept, because open connections count themselves in and out of it.
       const server = known.get(host);
       if (server) return Object.assign(server, { url, restUntil: 0, refusals: 0 });
-      return { host, url, active: 0, rate: 0, fresh: 0, measured: 0, idleSince: 0, restUntil: 0, refusals: 0 };
+      return { host, url, active: 0, rate: 0, pace: 0, fresh: 0, measured: 0, idleSince: 0, restUntil: 0, refusals: 0 };
     });
   }
 
@@ -242,7 +276,7 @@ export class Transfer {
     for (let start = 0, index = 0; start < size; start += this.blockSize, index++) {
       const end = Math.min(start + this.blockSize, size);
       const got = Math.min(Math.max(Number(saved?.got[index]) || 0, 0), end - start);
-      this.blocks.push({ start, end, got });
+      this.blocks.push({ start, end, got, drops: 0 });
     }
     this.received = this.blocks.reduce((sum, block) => sum + block.got, 0);
     // Lowest offsets first: the file then grows from the front, which Windows writes without first filling gaps with zeros.
@@ -306,11 +340,14 @@ export class Transfer {
     const now = Date.now();
     for (const server of this.servers) {
       if (server.active > 0 || server.fresh > 0) {
+        const each = server.fresh / Math.max(server.active, 1);
+        server.pace = server.measured === 0 ? each : server.pace * 0.6 + each * 0.4;
         server.rate = server.measured === 0 ? server.fresh : server.rate * 0.6 + server.fresh * 0.4;
         server.measured++;
       }
       server.fresh = 0;
     }
+    this.closeSlow(now);
     this.recent.push(this.freshBytes);
     this.freshBytes = 0;
     if (this.recent.length > 5) this.recent.shift();
@@ -318,6 +355,24 @@ export class Transfer {
 
     if (now - this.lastByteAt > GIVE_UP_MS) {
       this.fail(new TransferError(`${this.origin} sent nothing for two minutes. Resume to try again.`));
+    }
+  }
+
+  /** Closes connections that are far slower than the best server's lately. Their blocks go back in the queue with what they have. */
+  private closeSlow(now: number): void {
+    const paces = this.servers.filter((server) => server.restUntil <= now).map((server) => server.pace);
+    this.bestPace = Math.max(this.bestPace * BEST_KEPT, ...paces);
+    for (const stream of this.streams) {
+      stream.rate = stream.ticks === 0 ? stream.fresh : stream.rate * 0.6 + stream.fresh * 0.4;
+      stream.ticks++;
+      stream.fresh = 0;
+      const { block, rate } = stream;
+      if (stream.ticks < SLOW_AFTER_TICKS * (block.drops + 1)) continue;
+      if (rate >= this.bestPace * SLOW_SHARE) continue;
+      if (block.end - block.start - block.got <= rate * NEARLY_DONE_SECONDS) continue;
+      block.drops++;
+      this.streams.delete(stream);
+      stream.close();
     }
   }
 
@@ -439,7 +494,7 @@ export class Transfer {
   }
 
   /** Writes what arrives into the block, stopping when the block is full. */
-  private async receive(response: IncomingMessage, block: Block, server: Server): Promise<void> {
+  private async receive(response: IncomingMessage, block: Block, server: Server, stream?: Stream): Promise<void> {
     try {
       for await (const piece of response as AsyncIterable<Buffer>) {
         const room = block.end - block.start - block.got;
@@ -451,6 +506,7 @@ export class Transfer {
         this.received += chunk.length;
         this.freshBytes += chunk.length;
         server.fresh += chunk.length;
+        if (stream) stream.fresh += chunk.length;
         this.lastByteAt = Date.now();
         this.dirty = true;
       }
@@ -507,7 +563,13 @@ export class Transfer {
       }
 
       server.refusals = 0;
-      await this.receive(response, block, server);
+      const stream: Stream = { block, rate: 0, fresh: 0, ticks: 0, close: stop };
+      this.streams.add(stream);
+      try {
+        await this.receive(response, block, server, stream);
+      } finally {
+        this.streams.delete(stream);
+      }
     } finally {
       local.abort();
       this.halt.signal.removeEventListener("abort", stop);
